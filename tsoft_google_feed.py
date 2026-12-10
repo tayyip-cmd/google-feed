@@ -407,6 +407,19 @@ def write_feed(path, title, link, rows, shipping_price=None):
 
 # ----------------------------------------------------------------- ana akış
 
+def describe_fields(p):
+    """İlk ürünün alan adlarını ve satış fiyatı alanlarını kayda yazar (alış/maliyet hariç)."""
+    print("Örnek ürün alanları:", ", ".join(sorted(p.keys())))
+    for k in sorted(p.keys()):
+        if re.search(r"(?i)buying|cost|alis|alış|supplier", k):
+            continue
+        if re.search(r"(?i)price|currency|vat|kur|rate|discount|fiyat", k):
+            v = p[k]
+            if isinstance(v, (list, dict)):
+                v = json.dumps(v, ensure_ascii=False)[:400]
+            print(f"  {k} = {v}")
+
+
 def main(argv):
     base = env("TSOFT_URL")
     user, password = env("TSOFT_USER"), env("TSOFT_PASS")
@@ -445,6 +458,8 @@ def main(argv):
     rows, total, seen = [], 0, set()
     for p in api.products(with_variants=mapper.use_variants):
         total += 1
+        if total == 1:
+            describe_fields(p)
         for r in mapper.items(p):
             if r["id"] in seen:
                 mapper.skip("tekrarlanan id")
