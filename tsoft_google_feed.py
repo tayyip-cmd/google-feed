@@ -23,6 +23,9 @@ Ayarlar ortam değişkenleriyle verilir:
   INCLUDE_OUT_OF_STOCK "0" ise stoksuz ürünler feed'e hiç girmez (varsayılan 1:
                        out_of_stock olarak girer).
   USE_VARIANTS         "0" ise alt ürünler (beden/renk) ayrı satır yapılmaz (varsayılan 1).
+  RESPECT_COMPARISON_SITES "1" ise yalnızca "Karşılaştırma sitelerinde görünsün"
+                       seçeneği açık ürünler alınır (varsayılan: hepsi alınır).
+  DESC_MAX             Açıklama üst sınırı, karakter (varsayılan 1500, en fazla 5000).
 
 Kullanım:
   python3 tsoft_google_feed.py             # feed.xml üretir
@@ -41,6 +44,7 @@ import urllib.request
 from xml.sax.saxutils import escape
 
 PAGE_SIZE = 500  # product/get için T-Soft üst sınırı
+DESC_MAX = min(int(os.environ.get("DESC_MAX") or 1500), 5000)
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 VALID_GTIN_LENGTHS = {8, 12, 13, 14}
@@ -265,7 +269,7 @@ class Mapper:
         """Bir T-Soft ürününden bir veya daha fazla feed satırı üretir."""
         if "IsActive" in p and not truthy(p["IsActive"]):
             return self.skip("pasif ürün")
-        if "ComparisonSites" in p and str(p["ComparisonSites"]).strip() in ("0", "false", "False"):
+        if os.environ.get("RESPECT_COMPARISON_SITES") == "1" and "ComparisonSites" in p and str(p["ComparisonSites"]).strip() in ("0", "false", "False"):
             return self.skip("'Karşılaştırma sitelerinde görünsün' kapalı")
 
         code = str(first(p, "ProductCode", "ProductId") or "").strip()
@@ -292,7 +296,7 @@ class Mapper:
         if not sale or sale >= price:
             sale = None
 
-        desc = clean_text(first(p, "Details", "ShortDescription", "SeoDescription"), 5000,
+        desc = clean_text(first(p, "Details", "ShortDescription", "SeoDescription"), DESC_MAX,
                           strip_html=True) or title
         cat_code = str(p.get("DefaultCategoryCode") or "")
         gcat, cat_name = self.cats.get(cat_code, ("", ""))
