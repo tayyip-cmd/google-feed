@@ -26,6 +26,12 @@ Ayarlar ortam değişkenleriyle verilir:
   RESPECT_COMPARISON_SITES "1" ise yalnızca "Karşılaştırma sitelerinde görünsün"
                        seçeneği açık ürünler alınır (varsayılan: hepsi alınır).
   DESC_MAX             Açıklama üst sınırı, karakter (varsayılan 1500, en fazla 5000).
+  SITE_CURRENCY        Sitenin fiyat gösterdiği para birimi (varsayılan TRY).
+  SEND_SALE_PRICE      "0" ise üstü çizili fiyat gönderilmez, yalnızca güncel fiyat gider.
+
+Fiyat: T-Soft'un SellingPriceVatIncluded alanı, indirimli fiyatın sitede görünen
+(KDV dahil, dövizli ürünlerde TL'ye çevrilmiş) karşılığıdır. Güncel fiyat budur;
+liste fiyatı (SellingPrice) aynı oranla çevrilir. Böylece feed, sitedeki TL fiyatla birebir aynı olur.
 
 Kullanım:
   python3 tsoft_google_feed.py             # feed.xml üretir
@@ -208,7 +214,10 @@ class TSoft:
 
 class Mapper:
     def __init__(self, site_url, categories, price_includes_vat=False,
-                 default_brand="", include_oos=True, use_variants=True):
+                 default_brand="", include_oos=True, use_variants=True,
+                 site_currency="TRY", send_sale=True):
+        self.site_currency = site_currency
+        self.send_sale = send_sale
         self.site = site_url
         self.cats = categories
         self.price_includes_vat = price_includes_vat
@@ -221,18 +230,32 @@ class Mapper:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
         return []
 
-    def _gross(self, p, net_keys, gross_keys):
-        """KDV dahil fiyatı döndürür."""
-        g = parse_num(first(p, *gross_keys))
-        if g and g > 0:
-            return g
-        n = parse_num(first(p, *net_keys))
-        if not n or n <= 0:
-            return None
-        if self.price_includes_vat:
-            return n
-        vat = parse_num(p.get("Vat")) or 0
-        return round(n * (1 + vat / 100), 2)
+    def _pricing(self, p, ratio=None):
+        """(liste fiyatı, güncel fiyat, para birimi, oran) döndürür; ikisi de sitede görünen haliyle.
+
+        SellingPriceVatIncluded, indirimli fiyatın sitede görünen karşılığıdır (KDV dahil,
+        dövizli üründe site para birimine çevrilmiş). oran = bu değer / ürün para birimindeki fiyat.
+        Varyantlar ana ürünün oranını kullanır.
+        """
+        sell = parse_num(p.get("SellingPrice")) or 0
+        disc = parse_num(first(p, "DiscountedSellingPrice", "DiscountedPrice")) or 0
+        if sell <= 0 < disc:
+            sell = disc
+        eff = disc if 0 < disc < sell else sell
+        if ratio is None:
+            shown = parse_num(p.get("SellingPriceVatIncluded")) or 0
+            if shown > 0 and eff > 0:
+                ratio = shown / eff
+        if ratio:
+            return round(sell * ratio, 2), round(eff * ratio, 2), self.site_currency, ratio
+        vat = 0 if self.price_includes_vat else (parse_num(p.get("Vat")) or 0)
+        m = 1 + vat / 100
+        return round(sell * m, 2), round(eff * m, 2), currency_code(p.get("Currency")), None
+
+    def _price_fields(self, list_price, current, currency):
+        if self.send_sale and list_price > current + 0.009:
+            return fmt_price(list_price, currency), fmt_price(current, currency)
+        return fmt_price(current, currency), ""
 
     def _images(self, p):
         urls = []
@@ -286,20 +309,18 @@ class Mapper:
         if not images:
             return self.skip("görsel yok")
 
-        currency = currency_code(p.get("Currency"))
-        price = self._gross(p, ("SellingPrice",),
-                            ("SellingPriceVatIncluded", "SellingPriceWithVat", "PriceWithVat"))
-        if not price:
+        list_price, current, currency, ratio = self._pricing(p)
+        if not current or current <= 0:
             return self.skip("fiyat 0 veya yok")
-        sale = self._gross(p, ("DiscountedSellingPrice", "DiscountedPrice"),
-                           ("DiscountedSellingPriceVatIncluded", "DiscountedPriceVatIncluded"))
-        if not sale or sale >= price:
-            sale = None
+        price_str, sale_str = self._price_fields(list_price, current, currency)
 
         desc = clean_text(first(p, "Details", "ShortDescription", "SeoDescription"), DESC_MAX,
                           strip_html=True) or title
         cat_code = str(p.get("DefaultCategoryCode") or "")
         gcat, cat_name = self.cats.get(cat_code, ("", ""))
+        gid = str(p.get("GoogleCategoryId") or "").strip()
+        if not gcat and gid.isdigit() and gid != "0":
+            gcat = gid
         product_type = clean_text(first(p, "DefaultCategoryPath", "CategoryPath") or cat_name, 750)
 
         base = {
@@ -310,8 +331,8 @@ class Mapper:
             "image_link": images[0],
             "additional_image_link": images[1:11],
             "condition": "new",
-            "price": fmt_price(price, currency),
-            "sale_price": fmt_price(sale, currency) if sale else "",
+            "price": price_str,
+            "sale_price": sale_str,
             "brand": self._brand(p),
             "gtin": self._gtin(p.get("Barcode")),
             "mpn": clean_text(first(p, "ManufacturerPartNumber", "SupplierProductCode"), 70),
@@ -340,11 +361,10 @@ class Mapper:
                 row["title"] = clean_text(f"{title} - {' / '.join(props)}", 150)
             vv = dict(v)
             vv.setdefault("Vat", p.get("Vat"))  # KDV oranı ana üründe tutuluyor
-            vprice = self._gross(vv, ("SellingPrice",), ("SellingPriceVatIncluded",))
-            if vprice:
-                row["price"] = fmt_price(vprice, currency)
-                vsale = self._gross(vv, ("DiscountedSellingPrice",), ("DiscountedSellingPriceVatIncluded",))
-                row["sale_price"] = fmt_price(vsale, currency) if vsale and vsale < vprice else ""
+            vv.setdefault("Currency", p.get("Currency"))
+            vlist, vcur, vcurrency, _ = self._pricing(vv, ratio)
+            if vcur > 0:
+                row["price"], row["sale_price"] = self._price_fields(vlist, vcur, vcurrency)
             row["gtin"] = self._gtin(v.get("Barcode")) or ""
             row["stock"] = parse_num(v.get("Stock")) or 0
             vimg = absolute_url(first(v, "ImageUrl"), self.site)
@@ -453,6 +473,8 @@ def main(argv):
         default_brand=env("DEFAULT_BRAND"),
         include_oos=env("INCLUDE_OUT_OF_STOCK", "1") != "0",
         use_variants=env("USE_VARIANTS", "1") != "0",
+        site_currency=currency_code(env("SITE_CURRENCY", "TRY")),
+        send_sale=env("SEND_SALE_PRICE", "1") != "0",
     )
 
     rows, total, seen = [], 0, set()
