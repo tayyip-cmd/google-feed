@@ -30,6 +30,8 @@ Ayarlar ortam değişkenleriyle verilir:
   SEND_SALE_PRICE      "0" ise üstü çizili fiyat gönderilmez, yalnızca güncel fiyat gider.
   WEIGHT_UNIT          T-Soft'taki Weight alanının birimi: "kg" (varsayılan) veya "g".
   DEFAULT_WEIGHT_KG    Ağırlığı girilmemiş ürünler için kg (varsayılan 1). Boş bırakılırsa yazılmaz.
+  IMAGE_SIZE           T-Soft görsel boyutu son eki: B (büyük, varsayılan), O (orta) veya K (küçük).
+                       Google 31.01.2027'den itibaren en az 500x500 piksel istiyor; K (~374x540) yetmiyor.
 
 Fiyat: T-Soft'un SellingPriceVatIncluded alanı, indirimli fiyatın sitede görünen
 (KDV dahil, dövizli ürünlerde TL'ye çevrilmiş) karşılığıdır. Güncel fiyat budur;
@@ -55,6 +57,8 @@ PAGE_SIZE = 500  # product/get için T-Soft üst sınırı
 DESC_MAX = min(int(os.environ.get("DESC_MAX") or 1500), 5000)
 WEIGHT_DIV = 1000.0 if os.environ.get("WEIGHT_UNIT", "kg").strip().lower() in ("g", "gr", "gram") else 1.0
 _dw = os.environ.get("DEFAULT_WEIGHT_KG", "1").strip()
+IMAGE_SIZE = (os.environ.get("IMAGE_SIZE") or "B").strip().upper()
+IMAGE_SIZE_RE = re.compile(r"-(?:K|O|B)(\.(?:jpe?g|png|webp|gif))$", re.I)
 DEFAULT_WEIGHT_KG = float(_dw.replace(",", ".")) if _dw else None
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
@@ -279,6 +283,8 @@ class Mapper:
         seen, out = set(), []
         for u in urls:
             u = absolute_url(u, self.site)
+            if IMAGE_SIZE in ("K", "O", "B"):
+                u = IMAGE_SIZE_RE.sub(lambda m: "-" + IMAGE_SIZE + m.group(1), u)
             if u and u not in seen:
                 seen.add(u)
                 out.append(u)
