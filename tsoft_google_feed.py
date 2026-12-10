@@ -292,6 +292,8 @@ class Mapper:
 
     def _weight(self, p):
         w = parse_num(p.get("Weight"))
+        if w and WEIGHT_DIV == 1.0 and w > 100:
+            w = w / 1000.0  # 100 kg üstü gerçekçi değil: gram olarak girilmiş (ör. 5950 -> 5.95 kg)
         if w and w > 0:
             self.weights.append(w / WEIGHT_DIV)
             return f"{round(w / WEIGHT_DIV, 3):g} kg"
