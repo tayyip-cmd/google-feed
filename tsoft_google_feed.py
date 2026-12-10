@@ -28,6 +28,8 @@ Ayarlar ortam değişkenleriyle verilir:
   DESC_MAX             Açıklama üst sınırı, karakter (varsayılan 1500, en fazla 5000).
   SITE_CURRENCY        Sitenin fiyat gösterdiği para birimi (varsayılan TRY).
   SEND_SALE_PRICE      "0" ise üstü çizili fiyat gönderilmez, yalnızca güncel fiyat gider.
+  WEIGHT_UNIT          T-Soft'taki Weight alanının birimi: "kg" (varsayılan) veya "g".
+  DEFAULT_WEIGHT_KG    Ağırlığı girilmemiş ürünler için kg (varsayılan 1). Boş bırakılırsa yazılmaz.
 
 Fiyat: T-Soft'un SellingPriceVatIncluded alanı, indirimli fiyatın sitede görünen
 (KDV dahil, dövizli ürünlerde TL'ye çevrilmiş) karşılığıdır. Güncel fiyat budur;
@@ -51,6 +53,9 @@ from xml.sax.saxutils import escape
 
 PAGE_SIZE = 500  # product/get için T-Soft üst sınırı
 DESC_MAX = min(int(os.environ.get("DESC_MAX") or 1500), 5000)
+WEIGHT_DIV = 1000.0 if os.environ.get("WEIGHT_UNIT", "kg").strip().lower() in ("g", "gr", "gram") else 1.0
+_dw = os.environ.get("DEFAULT_WEIGHT_KG", "1").strip()
+DEFAULT_WEIGHT_KG = float(_dw.replace(",", ".")) if _dw else None
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 VALID_GTIN_LENGTHS = {8, 12, 13, 14}
@@ -225,6 +230,8 @@ class Mapper:
         self.include_oos = include_oos
         self.use_variants = use_variants
         self.skipped = {}
+        self.weights = []
+        self.missing_weight = 0
 
     def skip(self, reason):
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -283,6 +290,14 @@ class Mapper:
             b = first(b, "Name", "BrandName", "Brand")
         return clean_text(b, 70) or self.default_brand
 
+    def _weight(self, p):
+        w = parse_num(p.get("Weight"))
+        if w and w > 0:
+            self.weights.append(w / WEIGHT_DIV)
+            return f"{round(w / WEIGHT_DIV, 3):g} kg"
+        self.missing_weight += 1
+        return f"{DEFAULT_WEIGHT_KG:g} kg" if DEFAULT_WEIGHT_KG else ""
+
     @staticmethod
     def _gtin(v):
         s = re.sub(r"\D", "", str(v or ""))
@@ -339,6 +354,7 @@ class Mapper:
             "google_product_category": clean_text(gcat, 750),
             "product_type": product_type,
             "stock": parse_num(p.get("Stock")) or 0,
+            "shipping_weight": self._weight(p),
         }
 
         variants = p.get("SubProducts") if self.use_variants else None
@@ -401,7 +417,7 @@ def render_item(r, shipping_price=None):
     for u in r.get("additional_image_link", []):
         lines.append(tag("additional_image_link", u))
     for key in ("condition", "availability", "price", "sale_price", "brand", "gtin", "mpn",
-                "identifier_exists", "google_product_category", "product_type"):
+                "identifier_exists", "google_product_category", "product_type", "shipping_weight"):
         if r.get(key):
             lines.append(tag(key, r[key]))
     if shipping_price is not None:
@@ -499,6 +515,13 @@ def main(argv):
     print(f"Feed'e yazılan satır : {len(rows)}  -> {out}")
     for reason, n in sorted(mapper.skipped.items(), key=lambda x: -x[1]):
         print(f"  atlandı ({reason}): {n}")
+    w = sorted(mapper.weights)
+    if w:
+        q = lambda f: w[min(len(w) - 1, int(len(w) * f))]
+        print(f"Ağırlık (kg): {len(w)} üründe var, {mapper.missing_weight} üründe yok. "
+              f"en az {w[0]:g}, %50 {q(0.5):g}, %90 {q(0.9):g}, %99 {q(0.99):g}, en çok {w[-1]:g}")
+    else:
+        print(f"Ağırlık: hiçbir üründe yok ({mapper.missing_weight}).")
 
 
 if __name__ == "__main__":
