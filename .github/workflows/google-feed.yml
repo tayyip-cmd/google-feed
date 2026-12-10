@@ -1,0 +1,48 @@
+# .github/workflows/google-feed.yml
+# Her gün 05:00 ve 17:00 (Türkiye saati) T-Soft'tan feed üretir ve GitHub Pages'te yayınlar.
+# Feed adresi: https://<kullanici-adi>.github.io/<repo-adi>/feed.xml
+name: Google Merchant feed
+
+on:
+  schedule:
+    - cron: "0 2,14 * * *"   # UTC; Türkiye saatiyle 05:00 ve 17:00
+  workflow_dispatch: {}       # "Run workflow" düğmesiyle elle çalıştırma
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: google-feed
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Feed üret
+        env:
+          TSOFT_URL: ${{ secrets.TSOFT_URL }}
+          TSOFT_USER: ${{ secrets.TSOFT_USER }}
+          TSOFT_PASS: ${{ secrets.TSOFT_PASS }}
+          SITE_URL: ${{ vars.SITE_URL }}
+          DEFAULT_BRAND: ${{ vars.DEFAULT_BRAND }}
+          SHIPPING_PRICE: ${{ vars.SHIPPING_PRICE }}
+          PRICE_INCLUDES_VAT: ${{ vars.PRICE_INCLUDES_VAT }}
+          FEED_OUTPUT: public/feed.xml
+        run: |
+          mkdir -p public
+          python3 tsoft_google_feed.py
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - id: deploy
+        uses: actions/deploy-pages@v4
