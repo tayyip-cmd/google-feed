@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""
+T-Soft -> Google Merchant Center XML feed üretici.
+
+T-Soft REST1 web servisinden ürünleri çeker, Google'ın RSS 2.0 ürün feed
+biçimine çevirir ve tek bir XML dosyasına yazar. Merchant Center bu dosyanın
+URL'sini "Planlı getirme" ile her gün kendisi okur.
+
+Yalnızca Python standart kütüphanesini kullanır (Python 3.8+), kurulum gerekmez.
+
+Ayarlar ortam değişkenleriyle verilir:
+  TSOFT_URL            Mağaza adresi, ör. https://www.magazaniz.com   (zorunlu)
+  TSOFT_USER           Web servis kullanıcı adı                       (zorunlu)
+  TSOFT_PASS           Web servis şifresi                             (zorunlu)
+  SITE_URL             Ürün linklerinin kökü (varsayılan: TSOFT_URL)
+  FEED_OUTPUT          Çıktı dosyası (varsayılan: feed.xml)
+  FEED_TITLE           Feed başlığı (varsayılan: mağaza adresi)
+  PRICE_INCLUDES_VAT   "1" ise SellingPrice zaten KDV dahil kabul edilir.
+                       Boş/0 ise KDV dahil fiyat alanı yoksa Vat ile hesaplanır.
+  DEFAULT_BRAND        Markası boş ürünlere yazılacak marka (isteğe bağlı)
+  SHIPPING_PRICE       Ör. "0" veya "49.90". Boşsa kargo bloğu yazılmaz
+                       (kargoyu Merchant Center'da hesap düzeyinde ayarlayın).
+  INCLUDE_OUT_OF_STOCK "0" ise stoksuz ürünler feed'e hiç girmez (varsayılan 1:
+                       out_of_stock olarak girer).
+  USE_VARIANTS         "0" ise alt ürünler (beden/renk) ayrı satır yapılmaz (varsayılan 1).
+
+Kullanım:
+  python3 tsoft_google_feed.py             # feed.xml üretir
+  python3 tsoft_google_feed.py --dump 3    # ilk 3 ürünün ham JSON'unu tsoft_sample.json'a yazar
+"""
+
+import html
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from xml.sax.saxutils import escape
+
+PAGE_SIZE = 500  # product/get için T-Soft üst sınırı
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+VALID_GTIN_LENGTHS = {8, 12, 13, 14}
+INVALID_XML_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+# ----------------------------------------------------------------- yardımcılar
+
+def env(name, default=""):
+    return os.environ.get(name, default).strip()
+
+
+def first(d, *keys):
+    """Sözlükte verilen anahtarlardan ilk dolu olanın değerini döndürür."""
+    for k in keys:
+        v = d.get(k)
+        if v not in (None, "", [], {}):
+            return v
+    return None
+
+
+def truthy(v):
+    return str(v).strip().lower() in ("1", "true", "evet", "yes", "on")
+
+
+def parse_num(v):
+    """'1.234,56', '1234.56', '1234,56', 1234.5 -> float. Okunamazsa None."""
+    if v is None or v == "":
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip().replace(" ", "")
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):      # 1.234,56
+            s = s.replace(".", "").replace(",", ".")
+        else:                                # 1,234.56
+            s = s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def clean_text(s, limit, strip_html=False):
+    """Fazla boşlukları ve XML'de geçersiz karakterleri temizler; istenirse HTML etiketlerini atar."""
+    if not s:
+        return ""
+    s = str(s)
+    if strip_html:
+        s = re.sub(r"(?i)<br\s*/?>|</p>|</li>|</div>", " ", s)
+        s = re.sub(r"<[^>]+>", " ", s)
+    s = html.unescape(s)
+    s = INVALID_XML_CHARS.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > limit:
+        s = s[: limit - 1].rsplit(" ", 1)[0] + "…"
+    return s
+
+
+def absolute_url(u, root):
+    if not u:
+        return ""
+    u = str(u).strip()
+    if u.startswith("//"):
+        return "https:" + u
+    if u.startswith(("http://", "https://")):
+        return u
+    return root.rstrip("/") + "/" + u.lstrip("/")
+
+
+def fmt_price(value, currency):
+    return f"{value:.2f} {currency}"
+
+
+def currency_code(c):
+    c = (str(c or "").strip().upper())
+    return {"": "TRY", "TL": "TRY", "YTL": "TRY", "₺": "TRY"}.get(c, c)
+
+
+# ----------------------------------------------------------------- T-Soft API
+
+class TSoft:
+    def __init__(self, base, user, password):
+        self.base = base.rstrip("/")
+        self.user = user
+        self.password = password
+        self.token = None
+
+    def _post(self, path, fields, tries=3):
+        url = f"{self.base}/rest1/{path.strip('/')}/"
+        body = urllib.parse.urlencode(fields).encode()
+        req = urllib.request.Request(url, data=body, method="POST", headers={
+            "User-Agent": UA,  # User-Agent yoksa Cloudflare 403 (1010) döndürüyor
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        })
+        for attempt in range(1, tries + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                if e.code < 500 or attempt == tries:
+                    raise RuntimeError(f"{path}: HTTP {e.code} {e.read()[:300]!r}")
+            except (urllib.error.URLError, TimeoutError) as e:
+                if attempt == tries:
+                    raise RuntimeError(f"{path}: bağlantı hatası: {e}")
+            time.sleep(2 * attempt)
+
+    @staticmethod
+    def _messages(resp):
+        out = []
+        for m in resp.get("message") or []:
+            t = m.get("text") if isinstance(m, dict) else m
+            out.append(" ".join(t) if isinstance(t, list) else str(t))
+        return "; ".join(out)
+
+    def login(self):
+        resp = self._post(f"auth/login/{urllib.parse.quote(self.user)}", {"pass": self.password})
+        data = resp.get("data") or []
+        if not resp.get("success") or not data or not data[0].get("token"):
+            raise RuntimeError("T-Soft girişi başarısız: " + (self._messages(resp) or json.dumps(resp)[:300]))
+        self.token = data[0]["token"]
+
+    def call(self, path, **fields):
+        fields["token"] = self.token
+        resp = self._post(path, fields)
+        if not resp.get("success"):
+            raise RuntimeError(f"{path} başarısız: {self._messages(resp)}")
+        return resp
+
+    def products(self, with_variants):
+        start = 0
+        while True:
+            params = {
+                "start": start, "limit": PAGE_SIZE,
+                "FetchImageUrls": "true", "FetchDetails": "true",
+                "orderby": "ProductId ASC",
+            }
+            if with_variants:
+                params["FetchSubProducts"] = "true"
+            data = self.call("product/get", **params).get("data") or []
+            yield from data
+            if len(data) < PAGE_SIZE:
+                return
+            start += PAGE_SIZE
+
+    def google_categories(self):
+        """CategoryCode -> (GoogleProductsPath, CategoryName). Hata olursa boş döner."""
+        try:
+            data = self.call("category/getCategories", limit=5000).get("data") or []
+        except RuntimeError as e:
+            print(f"Uyarı: kategoriler alınamadı ({e}); google_product_category yazılmayacak.", file=sys.stderr)
+            return {}
+        return {str(c.get("CategoryCode")): (c.get("GoogleProductsPath") or "", c.get("CategoryName") or "")
+                for c in data if c.get("CategoryCode")}
+
+
+# ----------------------------------------------------------------- eşleme
+
+class Mapper:
+    def __init__(self, site_url, categories, price_includes_vat=False,
+                 default_brand="", include_oos=True, use_variants=True):
+        self.site = site_url
+        self.cats = categories
+        self.price_includes_vat = price_includes_vat
+        self.default_brand = default_brand
+        self.include_oos = include_oos
+        self.use_variants = use_variants
+        self.skipped = {}
+
+    def skip(self, reason):
+        self.skipped[reason] = self.skipped.get(reason, 0) + 1
+        return []
+
+    def _gross(self, p, net_keys, gross_keys):
+        """KDV dahil fiyatı döndürür."""
+        g = parse_num(first(p, *gross_keys))
+        if g and g > 0:
+            return g
+        n = parse_num(first(p, *net_keys))
+        if not n or n <= 0:
+            return None
+        if self.price_includes_vat:
+            return n
+        vat = parse_num(p.get("Vat")) or 0
+        return round(n * (1 + vat / 100), 2)
+
+    def _images(self, p):
+        urls = []
+        main = first(p, "ImageUrl", "Image", "MainImage")
+        if main:
+            urls.append(main)
+        for key in ("ImageUrls", "Images"):
+            lst = p.get(key)
+            if isinstance(lst, list):
+                for it in lst:
+                    u = first(it, "ImageUrl", "Url", "url", "Image") if isinstance(it, dict) else it
+                    if u:
+                        urls.append(u)
+        seen, out = set(), []
+        for u in urls:
+            u = absolute_url(u, self.site)
+            if u and u not in seen:
+                seen.add(u)
+                out.append(u)
+        return out
+
+    def _brand(self, p):
+        b = p.get("Brand")
+        if isinstance(b, dict):
+            b = first(b, "Name", "BrandName", "Brand")
+        return clean_text(b, 70) or self.default_brand
+
+    @staticmethod
+    def _gtin(v):
+        s = re.sub(r"\D", "", str(v or ""))
+        return s if len(s) in VALID_GTIN_LENGTHS and set(s) != {"0"} else ""
+
+    def items(self, p):
+        """Bir T-Soft ürününden bir veya daha fazla feed satırı üretir."""
+        if "IsActive" in p and not truthy(p["IsActive"]):
+            return self.skip("pasif ürün")
+        if "ComparisonSites" in p and str(p["ComparisonSites"]).strip() in ("0", "false", "False"):
+            return self.skip("'Karşılaştırma sitelerinde görünsün' kapalı")
+
+        code = str(first(p, "ProductCode", "ProductId") or "").strip()
+        title = clean_text(first(p, "ProductName", "Name"), 150)
+        if not code or not title:
+            return self.skip("kod veya ad yok")
+
+        link = first(p, "Url", "ProductUrl", "Link", "SeoLink")
+        link = absolute_url(link, self.site)
+        if not link:
+            return self.skip("ürün linki yok")
+
+        images = self._images(p)
+        if not images:
+            return self.skip("görsel yok")
+
+        currency = currency_code(p.get("Currency"))
+        price = self._gross(p, ("SellingPrice",),
+                            ("SellingPriceVatIncluded", "SellingPriceWithVat", "PriceWithVat"))
+        if not price:
+            return self.skip("fiyat 0 veya yok")
+        sale = self._gross(p, ("DiscountedSellingPrice", "DiscountedPrice"),
+                           ("DiscountedSellingPriceVatIncluded", "DiscountedPriceVatIncluded"))
+        if not sale or sale >= price:
+            sale = None
+
+        desc = clean_text(first(p, "Details", "ShortDescription", "SeoDescription"), 5000,
+                          strip_html=True) or title
+        cat_code = str(p.get("DefaultCategoryCode") or "")
+        gcat, cat_name = self.cats.get(cat_code, ("", ""))
+        product_type = clean_text(first(p, "DefaultCategoryPath", "CategoryPath") or cat_name, 750)
+
+        base = {
+            "id": code,
+            "title": title,
+            "description": desc,
+            "link": link,
+            "image_link": images[0],
+            "additional_image_link": images[1:11],
+            "condition": "new",
+            "price": fmt_price(price, currency),
+            "sale_price": fmt_price(sale, currency) if sale else "",
+            "brand": self._brand(p),
+            "gtin": self._gtin(p.get("Barcode")),
+            "mpn": clean_text(first(p, "ManufacturerPartNumber", "SupplierProductCode"), 70),
+            "google_product_category": clean_text(gcat, 750),
+            "product_type": product_type,
+            "stock": parse_num(p.get("Stock")) or 0,
+        }
+
+        variants = p.get("SubProducts") if self.use_variants else None
+        if not isinstance(variants, list) or not variants:
+            return self._finish([base])
+
+        rows = []
+        for v in variants:
+            if "IsActive" in v and not truthy(v["IsActive"]):
+                continue
+            vcode = str(first(v, "SubProductCode", "SubProductId") or "").strip()
+            if not vcode:
+                continue
+            props = [clean_text(first(v, k), 50) for k in ("Property1", "Property2")]
+            props = [x for x in props if x]
+            row = dict(base)
+            row["id"] = vcode
+            row["item_group_id"] = code
+            if props:
+                row["title"] = clean_text(f"{title} - {' / '.join(props)}", 150)
+            vv = dict(v)
+            vv.setdefault("Vat", p.get("Vat"))  # KDV oranı ana üründe tutuluyor
+            vprice = self._gross(vv, ("SellingPrice",), ("SellingPriceVatIncluded",))
+            if vprice:
+                row["price"] = fmt_price(vprice, currency)
+                vsale = self._gross(vv, ("DiscountedSellingPrice",), ("DiscountedSellingPriceVatIncluded",))
+                row["sale_price"] = fmt_price(vsale, currency) if vsale and vsale < vprice else ""
+            row["gtin"] = self._gtin(v.get("Barcode")) or ""
+            row["stock"] = parse_num(v.get("Stock")) or 0
+            vimg = absolute_url(first(v, "ImageUrl"), self.site)
+            if vimg:
+                row["image_link"] = vimg
+            row["variant_props"] = props
+            rows.append(row)
+        return self._finish(rows or [base])
+
+    def _finish(self, rows):
+        out = []
+        for r in rows:
+            r["availability"] = "in_stock" if r.pop("stock") > 0 else "out_of_stock"
+            if r["availability"] == "out_of_stock" and not self.include_oos:
+                self.skip("stok yok")
+                continue
+            if not r["gtin"] and not (r["brand"] and r["mpn"]):
+                r["identifier_exists"] = "no"
+            out.append(r)
+        return out
+
+
+# ----------------------------------------------------------------- XML
+
+def tag(name, value):
+    return f"<g:{name}>{escape(INVALID_XML_CHARS.sub('', str(value)))}</g:{name}>"
+
+
+def render_item(r, shipping_price=None):
+    lines = ["<item>"]
+    for key in ("id", "item_group_id", "title", "description", "link", "image_link"):
+        if r.get(key):
+            lines.append(tag(key, r[key]))
+    for u in r.get("additional_image_link", []):
+        lines.append(tag("additional_image_link", u))
+    for key in ("condition", "availability", "price", "sale_price", "brand", "gtin", "mpn",
+                "identifier_exists", "google_product_category", "product_type"):
+        if r.get(key):
+            lines.append(tag(key, r[key]))
+    if shipping_price is not None:
+        cur = r["price"].split()[-1]
+        lines.append("<g:shipping>" + tag("country", "TR") + tag("service", "Standart")
+                     + tag("price", fmt_price(shipping_price, cur)) + "</g:shipping>")
+    lines.append("</item>")
+    return "\n".join(lines)
+
+
+def write_feed(path, title, link, rows, shipping_price=None):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
+        f.write('<rss xmlns:g="http://base.google.com/ns/1.0" version="2.0">\n<channel>\n')
+        f.write(f"<title>{escape(title)}</title>\n<link>{escape(link)}</link>\n")
+        f.write("<description>Google Merchant Center ürün feed'i</description>\n")
+        for r in rows:
+            f.write(render_item(r, shipping_price) + "\n")
+        f.write("</channel>\n</rss>\n")
+    os.replace(tmp, path)  # yarım dosya hiçbir zaman yayına çıkmaz
+
+
+# ----------------------------------------------------------------- ana akış
+
+def main(argv):
+    base = env("TSOFT_URL")
+    user, password = env("TSOFT_USER"), env("TSOFT_PASS")
+    if not (base and user and password):
+        sys.exit("TSOFT_URL, TSOFT_USER ve TSOFT_PASS ortam değişkenleri gerekli.")
+    if not base.startswith("http"):
+        base = "https://" + base
+    site = env("SITE_URL") or base
+    out = env("FEED_OUTPUT", "feed.xml")
+
+    api = TSoft(base, user, password)
+    api.login()
+
+    if "--dump" in argv:
+        n = int(argv[argv.index("--dump") + 1]) if len(argv) > argv.index("--dump") + 1 else 3
+        sample = []
+        for p in api.products(with_variants=env("USE_VARIANTS", "1") != "0"):
+            sample.append(p)
+            if len(sample) >= n:
+                break
+        with open("tsoft_sample.json", "w", encoding="utf-8") as f:
+            json.dump(sample, f, ensure_ascii=False, indent=2)
+        print(f"{len(sample)} ürün tsoft_sample.json dosyasına yazıldı.")
+        return
+
+    ship = env("SHIPPING_PRICE")
+    mapper = Mapper(
+        site_url=site,
+        categories=api.google_categories(),
+        price_includes_vat=env("PRICE_INCLUDES_VAT") == "1",
+        default_brand=env("DEFAULT_BRAND"),
+        include_oos=env("INCLUDE_OUT_OF_STOCK", "1") != "0",
+        use_variants=env("USE_VARIANTS", "1") != "0",
+    )
+
+    rows, total, seen = [], 0, set()
+    for p in api.products(with_variants=mapper.use_variants):
+        total += 1
+        for r in mapper.items(p):
+            if r["id"] in seen:
+                mapper.skip("tekrarlanan id")
+                continue
+            seen.add(r["id"])
+            rows.append(r)
+
+    if not rows:
+        sys.exit(f"Hiç ürün yazılmadı ({total} ürün okundu). Eski feed korunuyor. Atlananlar: {mapper.skipped}")
+
+    write_feed(out, env("FEED_TITLE") or site, site, rows,
+               parse_num(ship) if ship != "" else None)
+
+    print(f"T-Soft'tan okunan ürün: {total}")
+    print(f"Feed'e yazılan satır : {len(rows)}  -> {out}")
+    for reason, n in sorted(mapper.skipped.items(), key=lambda x: -x[1]):
+        print(f"  atlandı ({reason}): {n}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
